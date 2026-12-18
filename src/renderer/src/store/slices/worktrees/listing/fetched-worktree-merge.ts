@@ -44,6 +44,10 @@ import {
   preserveConcurrentDisplayName,
   preserveConcurrentManualOrder
 } from './worktree-concurrent-field-preservation'
+import {
+  findMigratablePriorWorktreeIds,
+  reconcilePriorWorktreeIdentities
+} from './fetched-worktree-prior-identity-migration'
 
 export function mergeFetchedWorktrees(
   _set: Parameters<StateCreator<AppState, [], [], WorktreeSlice>>[0],
@@ -55,12 +59,17 @@ export function mergeFetchedWorktrees(
   if (args.purgeRemovedWorktrees !== false) {
     // Why before the updater: delayed views must commit text the purge may offer back.
     const state = get()
+    const migratablePriorIds = findMigratablePriorWorktreeIds(
+      state,
+      args.refresh.result.worktrees,
+      args.hostId
+    )
     const removedIds = getRemovedWorktreeIdsAfterAuthoritativeScan(
       state,
       args.repoId,
       args.refresh.result,
       args.hostId
-    )
+    ).filter((id) => !migratablePriorIds.has(id))
     precomputedRemoved = { state, ids: removedIds }
     flushPurgedWorkspaceEdits(
       state,
@@ -150,17 +159,24 @@ export function mergeFetchedWorktrees(
       args.hostId,
       matchOptions
     )
+    const { statePatch: priorIdentityPatch, migratedOldIds } = reconcilePriorWorktreeIdentities(
+      s,
+      refreshResult.worktrees,
+      args.hostId
+    )
+    const hasPriorIdentityPatch = Object.keys(priorIdentityPatch).length > 0
     const removedIds =
       args.purgeRemovedWorktrees === false
         ? []
-        : precomputedRemoved?.state === s
-          ? precomputedRemoved.ids
-          : getRemovedWorktreeIdsAfterAuthoritativeScan(
-              s,
-              args.repoId,
-              args.refresh.result,
-              args.hostId
-            )
+        : (precomputedRemoved?.state === s
+            ? precomputedRemoved.ids
+            : getRemovedWorktreeIdsAfterAuthoritativeScan(
+                s,
+                args.repoId,
+                args.refresh.result,
+                args.hostId
+              )
+          ).filter((id) => !migratedOldIds.has(id))
     authoritativelyRemovedIds = removedIds
     if (args.refresh.result.authoritative) {
       authoritativelySeenIds = args.refresh.result.worktrees.map((worktree) => worktree.id)
@@ -169,13 +185,16 @@ export function mergeFetchedWorktrees(
     if (
       !worktreesChanged &&
       !detectedChanged &&
+      !hasPriorIdentityPatch &&
       removedIds.length === 0 &&
       !versionChanged &&
       !authorityPatch
     ) {
       return s
     }
+    const stateForPurge = hasPriorIdentityPatch ? { ...s, ...priorIdentityPatch } : s
     return {
+      ...priorIdentityPatch,
       ...versionPatch,
       ...authorityPatch,
       ...(worktreesChanged
@@ -192,7 +211,7 @@ export function mergeFetchedWorktrees(
       ...detectedPatch,
       ...(removedIds.length > 0
         ? buildWorktreePurgeState(
-            s,
+            stateForPurge,
             removedIds.map((id) => hostWorktreeTarget({ id, hostId: args.hostId })),
             changedPaneKeys
           )

@@ -98,6 +98,14 @@ export async function createProfileStateStoreForStartup(
       )
       .catch((error: unknown) => console.error('[worktrees] startup re-key failed:', error))
   }
+  // Re-key `--separate-git-dir <store>/.git` main rows before hydration so saved state stays bound (#72349).
+  await import('../../../workspaces/catalog/separate-git-dir-startup')
+    .then(({ rekeySeparateGitDirWorktreesForStartup }) =>
+      rekeySeparateGitDirWorktreesForStartup(result.store, options)
+    )
+    .catch((error: unknown) =>
+      console.error('[worktrees] separate-git-dir startup re-key failed:', error)
+    )
   return result
 }
 

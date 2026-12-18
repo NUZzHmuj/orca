@@ -19,7 +19,9 @@ function runtimeDirname(pathValue: string): string {
   return normalized.slice(0, index)
 }
 
-type WorktreeCommonGitDirectory = { kind: 'resolved'; path: string } | { kind: 'unavailable' }
+type WorktreeCommonGitDirectory =
+  | { kind: 'resolved'; path: string; isPrimaryCheckout: boolean }
+  | { kind: 'unavailable' }
 
 export async function resolveWorktreeCommonGitDirectory(
   repo: Repo
@@ -46,7 +48,7 @@ export async function resolveWorktreeCommonGitDirectory(
     return null
   }
   if (dotGitStat.isDirectory()) {
-    return { kind: 'resolved', path: dotGitPath }
+    return { kind: 'resolved', path: dotGitPath, isPrimaryCheckout: true }
   }
   if (!dotGitStat.isFile()) {
     return null
@@ -58,12 +60,11 @@ export async function resolveWorktreeCommonGitDirectory(
       return null
     }
     const resolvedGitDir = resolveRuntimePath(repo.path, gitDir)
+    const isLinkedWorktree = getRuntimePathBasename(runtimeDirname(resolvedGitDir)) === 'worktrees'
     return {
       kind: 'resolved',
-      path:
-        getRuntimePathBasename(runtimeDirname(resolvedGitDir)) === 'worktrees'
-          ? runtimeDirname(runtimeDirname(resolvedGitDir))
-          : resolvedGitDir
+      path: isLinkedWorktree ? runtimeDirname(runtimeDirname(resolvedGitDir)) : resolvedGitDir,
+      isPrimaryCheckout: !isLinkedWorktree
     }
   } catch (error) {
     if (isUnavailablePathError(error)) {

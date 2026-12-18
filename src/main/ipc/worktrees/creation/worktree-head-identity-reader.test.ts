@@ -1,17 +1,29 @@
 import { afterEach, describe, expect, it } from 'vitest'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import {
+  closeTestStores,
+  createStore,
+  makeRepo,
+  testState
+} from '../../../persistence/persistence-test-harness'
 import {
   createWorktreeHeadIdentityCache,
   readGitCommonHeadIdentities
 } from './worktree-head-identity-reader'
+import { buildWorktreeBaseDirectoryWatchTargets } from './worktree-base-directory-watch-targets'
+import {
+  allCachedWorktreePaths,
+  cachedWorktreePathsForScope
+} from './worktree-head-identity-cached-paths'
 import { classifyWorktreeBaseChange } from './worktree-base-directory-event-filter'
 import {
   FULL_HEAD_IDENTITY_SCOPE,
   headIdentityEntryKey,
   mergeHeadIdentityScopes,
-  PACKED_REFS_HEAD_IDENTITY_SCOPE
+  PACKED_REFS_HEAD_IDENTITY_SCOPE,
+  PRIMARY_HEAD_IDENTITY_SCOPE
 } from './worktree-head-identity-scope'
 
 const readIdentities = async (
@@ -181,5 +193,117 @@ describe('readGitCommonHeadIdentities', () => {
     expect(change.headIdentityScope.all).toBe(false)
     expect(change.headIdentityScope.packedRefs).toBe(true)
     expect(change.gitStatusScope.all).toBe(true)
+  })
+})
+
+describe('separate-git-dir head-identity watcher alignment', () => {
+  const roots: string[] = []
+
+  afterEach(async () => {
+    await closeTestStores()
+    await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })))
+  })
+
+  function expectedListedPath(realPath: string): string {
+    return process.platform === 'win32' ? realPath.replace(/\\/g, '/') : realPath
+  }
+
+  async function setupSeparateRepo(gitDirName: string): Promise<{
+    root: string
+    commonDir: string
+    checkoutPath: string
+    expectedCheckoutPath: string
+  }> {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'orca-sep-head-watch-')))
+    roots.push(root)
+    testState.dir = join(root, 'profile-state')
+    await mkdir(testState.dir, { recursive: true })
+    const commonDir = join(root, 'git-store', gitDirName)
+    const checkoutPath = join(root, 'checkout')
+    await mkdir(join(commonDir, 'refs', 'heads'), { recursive: true })
+    await mkdir(checkoutPath, { recursive: true })
+    await writeFile(join(commonDir, 'HEAD'), 'ref: refs/heads/main\n')
+    await writeFile(join(commonDir, 'refs', 'heads', 'main'), `${OID_A}\n`)
+    await writeFile(join(checkoutPath, '.git'), `gitdir: ${expectedListedPath(commonDir)}\n`)
+    return {
+      root,
+      commonDir,
+      checkoutPath,
+      expectedCheckoutPath: expectedListedPath(checkoutPath)
+    }
+  }
+
+  it('attributes primary HEAD moves and index-status invalidation to <checkout> for --separate-git-dir <store>/.git', async () => {
+    const { commonDir, checkoutPath, expectedCheckoutPath } = await setupSeparateRepo('.git')
+    const store = createStore()
+    store.addRepo(makeRepo({ id: 'repo-sep', path: checkoutPath, kind: 'git' }))
+
+    const targets = await buildWorktreeBaseDirectoryWatchTargets(store)
+    const gitCommonTarget = [...targets.values()].find((target) => target.kind === 'git-common')
+    expect(gitCommonTarget?.path).toBe(commonDir)
+    expect(gitCommonTarget?.primaryWorktreePath).toBe(expectedCheckoutPath)
+
+    const cache = createWorktreeHeadIdentityCache()
+    const initial = await readGitCommonHeadIdentities(
+      gitCommonTarget!.path,
+      cache,
+      FULL_HEAD_IDENTITY_SCOPE,
+      gitCommonTarget?.primaryWorktreePath
+    )
+    expect(initial.identities).toEqual([
+      { worktreePath: expectedCheckoutPath, head: OID_A, branch: 'refs/heads/main' }
+    ])
+    expect(cachedWorktreePathsForScope(cache, PRIMARY_HEAD_IDENTITY_SCOPE)).toEqual([
+      expectedCheckoutPath
+    ])
+    expect(allCachedWorktreePaths(cache, true)).toEqual([expectedCheckoutPath])
+
+    await writeFile(join(commonDir, 'refs', 'heads', 'main'), `${OID_B}\n`)
+    const updated = await readGitCommonHeadIdentities(
+      gitCommonTarget!.path,
+      cache,
+      PRIMARY_HEAD_IDENTITY_SCOPE,
+      gitCommonTarget?.primaryWorktreePath
+    )
+    expect(updated.identities).toEqual([
+      { worktreePath: expectedCheckoutPath, head: OID_B, branch: 'refs/heads/main' }
+    ])
+  })
+
+  it('tracks custom-named separate git dirs and never attributes a linked worktree as primary', async () => {
+    const { root, commonDir, checkoutPath, expectedCheckoutPath } =
+      await setupSeparateRepo('custom-gitdir')
+    const linkedPath = join(root, 'linked-feat')
+    const linkedAdmin = join(commonDir, 'worktrees', 'feat')
+    await mkdir(linkedAdmin, { recursive: true })
+    await mkdir(linkedPath, { recursive: true })
+    await writeFile(join(commonDir, 'refs', 'heads', 'feat'), `${OID_B}\n`)
+    await writeFile(join(linkedAdmin, 'HEAD'), 'ref: refs/heads/feat\n')
+    await writeFile(join(linkedAdmin, 'gitdir'), `${join(linkedPath, '.git')}\n`)
+    await writeFile(join(linkedPath, '.git'), `gitdir: ${expectedListedPath(linkedAdmin)}\n`)
+
+    const store = createStore()
+    store.addRepo(makeRepo({ id: 'repo-linked', path: linkedPath, kind: 'git' }))
+    const linkedOnlyTargets = await buildWorktreeBaseDirectoryWatchTargets(store)
+    const linkedOnlyTarget = [...linkedOnlyTargets.values()].find(
+      (target) => target.kind === 'git-common'
+    )
+    expect(linkedOnlyTarget?.primaryWorktreePath).toBeUndefined()
+
+    store.addRepo(makeRepo({ id: 'repo-primary', path: checkoutPath, kind: 'git' }))
+    const mergedTargets = await buildWorktreeBaseDirectoryWatchTargets(store)
+    const mergedTarget = [...mergedTargets.values()].find((target) => target.kind === 'git-common')
+    expect(mergedTarget?.primaryWorktreePath).toBe(expectedCheckoutPath)
+
+    const result = await readGitCommonHeadIdentities(
+      mergedTarget!.path,
+      createWorktreeHeadIdentityCache(),
+      FULL_HEAD_IDENTITY_SCOPE,
+      mergedTarget?.primaryWorktreePath
+    )
+    expect(result.identities).toEqual([
+      { worktreePath: expectedCheckoutPath, head: OID_A, branch: 'refs/heads/main' },
+      { worktreePath: linkedPath, head: OID_B, branch: 'refs/heads/feat' }
+    ])
   })
 })
