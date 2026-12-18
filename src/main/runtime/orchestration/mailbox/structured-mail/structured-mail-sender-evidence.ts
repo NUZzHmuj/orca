@@ -1,6 +1,10 @@
 /** Per-message sender provenance and report-payload facts. */
 
-import type { AgentMessageSender } from '../../../../../shared/agent-session/journal/agent-session-message-source'
+import type {
+  AgentMessageSender,
+  OrchestrationMailMessage
+} from '../../../../../shared/agent-session/journal/agent-session-message-source'
+import { BOT_ITEM_MAIL_SENDER } from '../../../../../shared/bots/bot-item-mail-sender'
 import type { MessageRow, QuestionRow, RunRow } from '../../db/orchestration-records'
 import type { OrchestrationDb } from '../../db/orchestration-db'
 import { agentMessageSender, type SenderSnapshotResolver } from '../senders/agent-message-sender'
@@ -74,6 +78,41 @@ export function reportFact(message: MailSourceMessage): ReportFact {
     }
   }
   return { kind: 'invalid' }
+}
+
+/** Whether this message is Orca-authored item mail stamped as wholly owner-sourced. */
+export function isOwnerSourcedItemMail(
+  message: Pick<MailSourceMessage, 'from_handle' | 'payload'>
+): boolean {
+  if (
+    message.from_handle !== BOT_ITEM_MAIL_SENDER ||
+    !message.payload ||
+    !message.payload.includes('"ownerSourced"')
+  ) {
+    return false
+  }
+  try {
+    const parsed: unknown = JSON.parse(message.payload)
+    return (
+      typeof parsed === 'object' &&
+      parsed !== null &&
+      !Array.isArray(parsed) &&
+      'ownerSourced' in parsed &&
+      parsed.ownerSourced === true
+    )
+  } catch {
+    return false
+  }
+}
+
+/** One message entry on a mail notice, preserving Orca's host-authored owner-source stamp. */
+export function mailNoticeMessage(message: MailSourceMessage): OrchestrationMailMessage {
+  return {
+    messageId: message.id,
+    runId: message.run_id,
+    from: message.from_handle,
+    ...(isOwnerSourcedItemMail(message) ? { ownerSourced: true as const } : {})
+  }
 }
 
 /** Per-group cache for `run:` sender resolution: shares Run, question, and historical-answer lookups

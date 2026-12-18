@@ -8,10 +8,13 @@ import type { AgentJournalRenderItem } from '../../../../shared/agent-session/jo
 import { BOT_ITEM_MAIL_SENDER } from '../../../../shared/bots/bot-item-mail-sender'
 import type { AgentJournalBotItemNoteItem } from '../../../../shared/bots/bot-item-note'
 import { botItemEventId } from '../../../../shared/bots/bot-items'
+import { botMemorySourceLabel, botMemorySourcesOf } from '../../../../shared/bots/bot-memory-source'
 import { folderWorkspaceKey } from '../../../../shared/workspace/identity/workspace-scope'
 import { noteBotItemWrite } from '../../../bots/bot-item-chat-notes'
+import { BOT_ITEM_WAITING_CHECK_BACK_MS } from '../../../bots/bot-item-waiting-check-back'
 import { BotItemsStore } from '../../../bots/bot-items-store'
 import type { BotItemMail } from '../../../bots/bot-items-schema'
+import { typedInOrcaByPerson } from '../../../bots/bot-typed-in-orca'
 import { createTrackedJournalOpener } from '../../../native-chat/agent-session-journal/store-lifecycle/journal-host-database-test-support'
 import { structuredAgentStartJournal } from '../../../native-chat/agent-session-wire/acquisition/structured-agent-start-journal'
 import type { StructuredAgentSessionHost } from '../../../native-chat/agent-session-wire/host/structured-agent-session-host'
@@ -23,6 +26,7 @@ import { setStructuredAgentSessionHost } from '../../../native-chat/agent-sessio
 import { agentSessionRecordFixture } from '../../../native-chat/testing/agent-session-record-test-fixture'
 import { openTestAgentSessionDatabase } from '../../agent-session/records/agent-session-record-store-test-harness'
 import { OrchestrationDb } from '../../orchestration/db/orchestration-db'
+import { structuredMailMessage } from '../../orchestration/mailbox/structured-mail/structured-mail-source'
 import type { OrcaRuntimeService } from '../../orca-runtime'
 import { botItemMailId, sendBotItemMail } from './bots-items-mail'
 
@@ -410,7 +414,26 @@ describe('sendBotItemMail same-bot sibling-chat self-echoes', () => {
     expect(sent).toBeDefined()
     expect(sent?.from_handle).toBe(BOT_ITEM_MAIL_SENDER)
     expect(sent?.to_handle).toBe(`orca_session_id:${THREAD}`)
-    expect(JSON.parse(sent!.payload!)).toMatchObject({ askedInConversation: THREAD })
+    expect(JSON.parse(sent!.payload!)).toMatchObject({
+      askedInConversation: THREAD,
+      ownerSourced: true
+    })
+    const delivered = structuredMailMessage({
+      db: rig.mail,
+      mailboxHandle: sent!.to_handle,
+      dispatchId: null,
+      message: sent!,
+      cliCommand: 'orca',
+      senderSnapshot: () => ({ name: 'Items', agent: null }),
+      followUp: undefined
+    }).body
+    expect(botMemorySourceLabel([botMemorySourcesOf([delivered])])).toBeNull()
+    expect(
+      typedInOrcaByPerson(
+        { itemId: 'item-mail-owner', revision: 1, sequence: 1, observedAt: 1, body: delivered },
+        () => true
+      )
+    ).toBe(false)
     expect(rig.wakes).toEqual([{ to: `orca_session_id:${THREAD}`, type: 'status' }])
 
     const notes = await rig.readNotes(THREAD)
@@ -456,6 +479,17 @@ describe('sendBotItemMail same-bot sibling-chat self-echoes', () => {
     expect(sent?.subject).toContain('Your owner')
     expect(sent?.body).toContain('Drafted changelog section.')
     expect(sent?.body).toContain('Include the migration callout too.')
+    expect(JSON.parse(sent!.payload!)).not.toHaveProperty('ownerSourced')
+    const delivered = structuredMailMessage({
+      db: rig.mail,
+      mailboxHandle: sent!.to_handle,
+      dispatchId: null,
+      message: sent!,
+      cliCommand: 'orca',
+      senderSnapshot: () => ({ name: 'Items', agent: null }),
+      followUp: undefined
+    }).body
+    expect(botMemorySourceLabel([botMemorySourcesOf([delivered])])).toBe('another agent')
     expect(rig.wakes).toEqual([{ to: `orca_session_id:${HOME}`, type: 'status' }])
 
     expect(await rig.readNotes(HOME)).toEqual([])
@@ -485,9 +519,68 @@ describe('sendBotItemMail same-bot sibling-chat self-echoes', () => {
     expect(sent).toBeDefined()
     expect(sent?.from_handle).toBe(BOT_ITEM_MAIL_SENDER)
     expect(sent?.subject).toContain('Another agent linked to it')
+    expect(JSON.parse(sent!.payload!)).not.toHaveProperty('ownerSourced')
     expect(rig.wakes).toEqual([{ to: `orca_session_id:${HOME}`, type: 'status' }])
 
     expect(await rig.readNotes(HOME)).toEqual([])
+  })
+
+  it('stamps ownerSourced for owner paired-device writes but omits it for teammate and Orca item mail', async () => {
+    const rig = await createRig()
+    const { uid } = rig.items.add(
+      {
+        ownerBotId: BOT_ID,
+        chatId: HOME,
+        source: { kind: 'home', title: 'Home Chat' },
+        title: 'Confirm deployment plan',
+        status: 'working',
+        links: []
+      },
+      HOME_ACTOR,
+      1_000
+    )
+
+    const deliverLatest = async () => {
+      const owed = rig.items.owedMail(0).mails.at(-1)!
+      expect(await sendBotItemMail(rig.runtime, owed)).toBe(true)
+      rig.items.markMailSent(owed.changes.map(({ event }) => event.id))
+      const sent = rig.mail.getMessageById(botItemMailId(owed.id))!
+      const { body } = structuredMailMessage({
+        db: rig.mail,
+        mailboxHandle: sent.to_handle,
+        dispatchId: null,
+        message: sent,
+        cliCommand: 'orca',
+        senderSnapshot: () => ({ name: 'Items', agent: null }),
+        followUp: undefined
+      })
+      return {
+        sent,
+        label: botMemorySourceLabel([botMemorySourcesOf([body])])
+      }
+    }
+
+    rig.items.ownerComment(
+      uid,
+      'Hold until Alice reviews.',
+      { kind: 'owner', person: { accountId: 'acct-alice', name: 'Alice' } },
+      [],
+      2_000
+    )
+    const teammate = await deliverLatest()
+    expect(JSON.parse(teammate.sent.payload!)).not.toHaveProperty('ownerSourced')
+    expect(teammate.label).toBe('another agent')
+
+    rig.items.ownerComment(uid, 'Ship from phone.', { kind: 'owner', device: 'phone-1' }, [], 3_000)
+    const ownerDevice = await deliverLatest()
+    expect(JSON.parse(ownerDevice.sent.payload!)).toMatchObject({ ownerSourced: true })
+    expect(ownerDevice.label).toBeNull()
+
+    rig.items.set(uid, { status: 'waiting', note: 'upstream review' }, HOME_ACTOR, 4_000)
+    rig.items.waitingCheckBacks(4_000 + BOT_ITEM_WAITING_CHECK_BACK_MS, [BOT_ID], [])
+    const checkBack = await deliverLatest()
+    expect(JSON.parse(checkBack.sent.payload!)).not.toHaveProperty('ownerSourced')
+    expect(checkBack.label).toBe('another agent')
   })
 
   it('stays idempotent across retries and host restarts without duplicating passive ask notes', async () => {
