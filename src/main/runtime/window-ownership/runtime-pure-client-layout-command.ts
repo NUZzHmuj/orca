@@ -1,3 +1,7 @@
+import {
+  parseExecutionHostId,
+  type ExecutionHostId
+} from '../../../shared/execution-host/execution-host'
 import type { WorkspaceIdentity } from '../../../shared/window-ownership/window-claims'
 import type { LayoutApplyReply } from '../../../shared/workspace-layout/workspace-layout-command-types'
 import type { WindowLayoutCommand } from '../terminal/layout/runtime-layout-apply'
@@ -8,15 +12,21 @@ import type { RemoteServerLayoutManager } from '../workspace-layout/remote-serve
 export function applyPureClientRemoteLayoutCommand(
   remoteServerLayouts: Pick<RemoteServerLayoutManager, 'applyDirect'>,
   resolveWorkspace: (workspaceKey: string) => WorkspaceIdentity,
-  command: WindowLayoutCommand
+  command: WindowLayoutCommand,
+  explicitHostId?: ExecutionHostId
 ): Promise<LayoutApplyReply> | null {
+  const isExplicitRuntime = parseExecutionHostId(explicitHostId)?.kind === 'runtime'
   if (
     command.type !== 'splitGroup' &&
     command.type !== 'createEmptyGroup' &&
     command.type !== 'moveTab' &&
     command.type !== 'moveTabs'
   ) {
-    return null
+    return isExplicitRuntime ? Promise.resolve({ ok: false, code: 'host_not_owned' }) : null
   }
-  return remoteServerLayouts.applyDirect(resolveWorkspace(command.workspace), command)
+  const direct = remoteServerLayouts.applyDirect(resolveWorkspace(command.workspace), command)
+  if (direct) {
+    return direct
+  }
+  return isExplicitRuntime ? Promise.resolve({ ok: false, code: 'host_not_owned' }) : null
 }
