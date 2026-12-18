@@ -1,6 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { TUI_AGENT_AUTO_PICK_ORDER } from '../../../../../../../../shared/agent-launch/catalog/tui-agent-selection'
+import type { AgentSessionModelCatalogResult } from '../../../../../../../../shared/agent-session/agent-session-wire'
+import { resolveAgentLaunchCommand } from '../../../../../../../../shared/agent-launch/startup/tui-agent-launch-command'
+import { ORCHESTRATION_WORKER_LAUNCH_PREFERENCES_RUNTIME_CAPABILITY } from '../../../../../../../../shared/orchestration/orchestration-runtime-capabilities'
+import { parseAgyModelListing } from '../../../../../../../antigravity/antigravity-model-listing'
 import type { OrcaRuntimeService } from '../../../../../../orca-runtime'
+import { resolveFederatedWorkerLaunchPreferences } from './worker-launch-preferences'
 
 const detectAgentsOnHost = vi.fn()
 const assertAgentDetectionHostRunning = vi.fn()
@@ -12,7 +17,10 @@ vi.mock('../../../../../../../preflight/workspace-agent-detection', () => ({
   detectAgentsOnHost: (...args: unknown[]) => detectAgentsOnHost(...args)
 }))
 
-import { prepareLocalWorkerStart } from './worker-start-validation'
+import {
+  prepareFederationAttachmentWorkerStart,
+  prepareLocalWorkerStart
+} from './worker-start-validation'
 
 function fakeRuntime(disabledTuiAgents: string[] = []): OrcaRuntimeService {
   const stub = {
@@ -92,5 +100,282 @@ describe('worker-start missing-agent hint', () => {
     for (const msg of messages) {
       expect(msg).toContain('Pass --agent with one of: claude, codex.')
     }
+  })
+})
+
+describe('worker-start Antigravity discovered effort validation', () => {
+  const DISCOVERED_MODELS = parseAgyModelListing(
+    [
+      'gemini-4-neon-low\tGemini 4 Neon (Low)',
+      'gemini-4-neon-medium\tGemini 4 Neon (Medium)',
+      'gemini-4-neon-high\tGemini 4 Neon (High)',
+      'gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)',
+      'gemini-4-carbon-low\tGemini 4 Carbon (Low)',
+      'gemini-4-carbon-medium\tGemini 4 Carbon (Medium)',
+      'gemini-4-carbon-high\tGemini 4 Carbon (High)',
+      'gemini-pro-orchestrator\tOrchestrator (Carbon)',
+      'gpt-oss-120b-medium\tGPT-OSS 120B (Medium)'
+    ].join('\n')
+  )
+
+  function antigravityRuntime(
+    readImpl: () => Promise<AgentSessionModelCatalogResult> = async () => ({
+      origin: 'probe',
+      models: DISCOVERED_MODELS,
+      fetchedAt: 1
+    }),
+    hasCatalog = true
+  ) {
+    const read = vi.fn(readImpl)
+    const stub = {
+      validateOrchestrationAgentLauncher: () => {},
+      structuredAgentModelCatalog: async () => (hasCatalog ? { read } : undefined)
+    }
+    // oxlint-disable-next-line typescript/consistent-type-assertions -- SAFETY: Antigravity worker validation only reads these members.
+    const runtime = stub as unknown as OrcaRuntimeService
+    return { runtime, read }
+  }
+
+  it('accepts discovered xhigh for local, federated, and follow-up starts', async () => {
+    const { runtime, read } = antigravityRuntime()
+    const local = await prepareLocalWorkerStart({
+      params: {
+        from: 'coordinator',
+        spec: 'test',
+        agent: 'antigravity',
+        model: 'gemini-4-neon',
+        effort: 'xhigh'
+      },
+      createsWorktree: true,
+      runtime
+    })
+    expect(local.launch).toEqual({
+      preferences: { model: 'gemini-4-neon', effort: 'xhigh' },
+      receipt: {
+        requested: { agent: 'antigravity', model: 'gemini-4-neon', effort: 'xhigh' },
+        effective: { agent: 'antigravity', model: 'gemini-4-neon', effort: 'xhigh' }
+      },
+      acceptedEfforts: ['low', 'medium', 'high', 'xhigh']
+    })
+    expect(read).toHaveBeenCalledWith({
+      agent: 'antigravity',
+      waitForListing: true,
+      progress: false
+    })
+
+    const terminal = resolveAgentLaunchCommand({
+      agent: 'antigravity',
+      cmdOverrides: {},
+      platform: 'linux',
+      shell: 'posix',
+      sessionOptions: local.launch.preferences,
+      sessionOptionsOverrideAgentArgs: true,
+      acceptedEfforts: local.launch.acceptedEfforts
+    })
+    expect(terminal).toMatchObject({
+      ok: true,
+      command: "agy '--model' 'gemini-4-neon' '--effort' 'xhigh'"
+    })
+
+    const federated = await prepareFederationAttachmentWorkerStart({
+      params: {
+        runId: 'run-1',
+        dispatchId: 'disp-1',
+        taskId: 'task-1',
+        taskSpec: 'test',
+        protocolVersion: 1,
+        worktree: 'id:wt-1',
+        agent: 'antigravity',
+        model: 'gemini-4-neon',
+        effort: 'xhigh'
+      },
+      createsWorktree: false,
+      runtime
+    })
+    expect(federated.launch.acceptedEfforts).toEqual(['low', 'medium', 'high', 'xhigh'])
+
+    const followUp = await prepareLocalWorkerStart({
+      params: {
+        from: 'coordinator',
+        spec: 'follow-up',
+        agent: 'antigravity',
+        model: 'gemini-4-neon',
+        effort: 'xhigh',
+        inheritedLaunchPreferences: true
+      },
+      createsWorktree: false,
+      runtime
+    })
+    expect(followUp.launch.preferences).toEqual({ model: 'gemini-4-neon', effort: 'xhigh' })
+    expect(followUp.launch.warning).toBeUndefined()
+  })
+
+  it('rejects unsupported xhigh and drops inherited preferences with a warning', async () => {
+    const { runtime } = antigravityRuntime()
+    for (const model of ['gemini-4-carbon', 'gemini-pro-orchestrator']) {
+      await expect(
+        prepareLocalWorkerStart({
+          params: {
+            from: 'coordinator',
+            spec: 'test',
+            agent: 'antigravity',
+            model,
+            effort: 'xhigh'
+          },
+          createsWorktree: false,
+          runtime
+        })
+      ).rejects.toMatchObject({
+        code: 'invalid_argument',
+        message: `Agent antigravity model ${model} does not support effort xhigh.`
+      })
+    }
+
+    const dropped = await prepareLocalWorkerStart({
+      params: {
+        from: 'coordinator',
+        spec: 'follow-up',
+        agent: 'antigravity',
+        model: 'gemini-4-carbon',
+        effort: 'xhigh',
+        inheritedLaunchPreferences: true
+      },
+      createsWorktree: false,
+      runtime
+    })
+    expect(dropped.launch.preferences).toBeUndefined()
+    expect(dropped.launch.warning).toContain(
+      'Agent antigravity model gemini-4-carbon does not support effort xhigh.'
+    )
+  })
+
+  it('validates leveled ids against the catalog without stripping single-level ids', async () => {
+    const { runtime } = antigravityRuntime()
+    await expect(
+      prepareLocalWorkerStart({
+        params: {
+          from: 'coordinator',
+          spec: 'test',
+          agent: 'antigravity',
+          model: 'gpt-oss-120b-medium',
+          effort: 'xhigh'
+        },
+        createsWorktree: false,
+        runtime
+      })
+    ).rejects.toMatchObject({
+      code: 'invalid_argument',
+      message: 'Agent antigravity model gpt-oss-120b-medium does not support effort xhigh.'
+    })
+
+    const matched = await prepareLocalWorkerStart({
+      params: {
+        from: 'coordinator',
+        spec: 'test',
+        agent: 'antigravity',
+        model: 'gemini-4-neon-xhigh',
+        effort: 'xhigh'
+      },
+      createsWorktree: false,
+      runtime
+    })
+    expect(matched.launch.preferences).toEqual({ model: 'gemini-4-neon-xhigh', effort: 'xhigh' })
+
+    const releveled = await prepareLocalWorkerStart({
+      params: {
+        from: 'coordinator',
+        spec: 'test',
+        agent: 'antigravity',
+        model: 'gemini-4-neon-low',
+        effort: 'xhigh'
+      },
+      createsWorktree: false,
+      runtime
+    })
+    expect(releveled.launch.preferences).toEqual({ model: 'gemini-4-neon-low', effort: 'xhigh' })
+
+    for (const [model, effort] of [
+      ['gemini-4-neon-xhigh', 'max'],
+      ['gemini-4-neon-max', 'xhigh']
+    ]) {
+      await expect(
+        prepareLocalWorkerStart({
+          params: { from: 'coordinator', spec: 'test', agent: 'antigravity', model, effort },
+          createsWorktree: false,
+          runtime
+        })
+      ).rejects.toMatchObject({
+        code: 'invalid_argument',
+        message: `Agent antigravity model ${model} does not support effort ${effort}.`
+      })
+    }
+  })
+
+  it('fails closed on unavailable or failed catalogs while keeping static high fast', async () => {
+    const unknownCatalog = antigravityRuntime(async () => ({ origin: 'unknown' }))
+    await expect(
+      prepareLocalWorkerStart({
+        params: {
+          from: 'coordinator',
+          spec: 'test',
+          agent: 'antigravity',
+          model: 'gemini-4-neon',
+          effort: 'xhigh'
+        },
+        createsWorktree: false,
+        runtime: unknownCatalog.runtime
+      })
+    ).rejects.toMatchObject({ code: 'invalid_argument' })
+
+    const failedProbe = antigravityRuntime(async () => {
+      throw new Error('agy models timed out')
+    })
+    await expect(
+      prepareLocalWorkerStart({
+        params: {
+          from: 'coordinator',
+          spec: 'test',
+          agent: 'antigravity',
+          model: 'gemini-4-neon',
+          effort: 'xhigh'
+        },
+        createsWorktree: false,
+        runtime: failedProbe.runtime
+      })
+    ).rejects.toMatchObject({ code: 'invalid_argument' })
+
+    const missingService = antigravityRuntime(async () => ({ origin: 'unknown' }), false)
+    const staticHigh = await prepareLocalWorkerStart({
+      params: {
+        from: 'coordinator',
+        spec: 'test',
+        agent: 'antigravity',
+        model: 'gemini-4-neon',
+        effort: 'high'
+      },
+      createsWorktree: false,
+      runtime: missingService.runtime
+    })
+    expect(staticHigh.launch.preferences).toEqual({ model: 'gemini-4-neon', effort: 'high' })
+    expect(missingService.read).not.toHaveBeenCalled()
+  })
+
+  it('defers xhigh on the federated sender while refusing bogus spellings', () => {
+    const deferred = resolveFederatedWorkerLaunchPreferences({
+      params: { agent: 'antigravity', model: 'gemini-4-neon', effort: 'xhigh' },
+      createsWorktree: false,
+      capabilities: [ORCHESTRATION_WORKER_LAUNCH_PREFERENCES_RUNTIME_CAPABILITY],
+      serverName: 'remote-box'
+    })
+    expect(deferred).toMatchObject({ model: 'gemini-4-neon', effort: 'xhigh' })
+
+    expect(() =>
+      resolveFederatedWorkerLaunchPreferences({
+        params: { agent: 'antigravity', model: 'gemini-4-neon', effort: 'turbo' },
+        createsWorktree: false,
+        capabilities: [ORCHESTRATION_WORKER_LAUNCH_PREFERENCES_RUNTIME_CAPABILITY],
+        serverName: 'remote-box'
+      })
+    ).toThrow(expect.objectContaining({ code: 'invalid_argument' }))
   })
 })

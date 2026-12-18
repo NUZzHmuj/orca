@@ -55,6 +55,8 @@ type StartupEnvironment = {
   suppressStartupUpdatePrompt?: boolean
   /** Caller-supplied telemetry attribution, validated leniently at the host boundary. */
   launchSource?: string
+  /** Host-verified efforts for this launch's model (e.g. Antigravity discovered catalog). */
+  acceptedEfforts?: readonly string[]
 }
 
 /** Choose requested, default or execution-host-detected agent; null means no agent. */
@@ -210,6 +212,7 @@ export async function buildWorktreeStartupForAgent(
     ...(environment.agentArgs !== undefined ? { agentArgs: environment.agentArgs } : {}),
     ...(environment.extraAgentArgs ? { extraAgentArgs: environment.extraAgentArgs } : {}),
     ...(environment.suppressStartupUpdatePrompt ? { suppressStartupUpdatePrompt: true } : {}),
+    ...(environment.acceptedEfforts ? { acceptedEfforts: environment.acceptedEfforts } : {}),
     sessionOptions:
       environment.sessionOptions ?? environment.toSessionOptions(environment.launchPreferences)
   })
@@ -275,12 +278,7 @@ export async function resolveWorktreeCreateAgentStartup(
     agent: TuiAgent,
     prompt: string | undefined,
     preferences: AgentLaunchPreferences | undefined,
-    inputs: {
-      agentArgs?: string | null
-      sessionOptions?: Readonly<Record<string, SessionOptionValue>>
-      extraAgentArgs?: string
-      suppressStartupUpdatePrompt?: boolean
-      launchSource?: string
+    inputs: Omit<StartupEnvironment, 'repo' | 'settings' | 'getLaunchRuntime'> & {
       onPromptCarry?: (carried: boolean) => void
       forceLine?: true
     }
@@ -307,6 +305,7 @@ export async function resolveWorktreeCreateAgentStartup(
     ...(args.startupExtraAgentArgs ? { extraAgentArgs: args.startupExtraAgentArgs } : {}),
     ...(args.startupSuppressUpdatePrompt ? { suppressStartupUpdatePrompt: true } : {}),
     ...(args.startupLaunchSource ? { launchSource: args.startupLaunchSource } : {}),
+    ...(args.startupAcceptedEfforts ? { acceptedEfforts: args.startupAcceptedEfforts } : {}),
     ...(args.onStartupPromptCarry ? { onPromptCarry: args.onStartupPromptCarry } : {}),
     ...(args.startupPromptCarry === 'force-line' ? { forceLine: true as const } : {})
   })

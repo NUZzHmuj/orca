@@ -11,6 +11,9 @@ import { assertTerminalLaunchAdmissible } from '../../../../agent-launch/agent-l
 import type { AgentLaunchParams } from '../../../../../shared/rpc-contract/agent-launch/agent-launch-params'
 import { resolveAgentLaunchModeOnHost } from '../../../../agent-launch/agent-launch-mode'
 import { assertTuiAgentLaunchEnabled } from '../../../../agent-launch/disabled-agent-launch-refusal'
+import { isAntigravityEffortLevel } from '../../../../../shared/agent-session/options/catalog-providers/agent-session-option-catalog-antigravity'
+import { resolveAntigravityLaunchAcceptedEfforts } from '../../../agent-session/model-catalog/antigravity-launch-effort'
+import { OrchestrationError } from '../../../orchestration/orchestration-error'
 
 import type { EarlyAgentLaunchTab } from './agent-launch-tab-publication'
 
@@ -36,11 +39,42 @@ async function agentLaunchTarget(
   }
 }
 
+async function resolveAgentLaunchAntigravityEfforts(
+  params: AgentLaunchParams,
+  runtime: OrcaRuntimeService
+): Promise<readonly string[] | undefined> {
+  if (params.reuseTerminal || params.agent !== 'antigravity') {
+    return undefined
+  }
+  const model = params.sessionOptions?.model?.trim()
+  const effort = params.sessionOptions?.effort?.trim()
+  if (!model || !effort) {
+    return undefined
+  }
+  if (!isAntigravityEffortLevel(effort)) {
+    throw new OrchestrationError(
+      'invalid_argument',
+      `Agent antigravity model ${model} does not support effort ${effort}.`
+    )
+  }
+  const checked = await resolveAntigravityLaunchAcceptedEfforts({
+    runtime,
+    agent: params.agent,
+    model,
+    effort
+  })
+  if (checked.kind === 'refused') {
+    throw new OrchestrationError('invalid_argument', checked.message)
+  }
+  return checked.kind === 'accepted' ? checked.acceptedEfforts : undefined
+}
+
 async function agentLaunchIntent(
   params: AgentLaunchParams,
   runtime: OrcaRuntimeService,
   /** The pane of a tab already shown for this launch; the spawn must land in it. */
-  publishedPaneKey: string | undefined
+  publishedPaneKey: string | undefined,
+  acceptedEfforts?: readonly string[]
 ): Promise<ResolvedAgentLaunchIntent> {
   const paneKey = publishedPaneKey ?? params.paneKey
   return {
@@ -60,7 +94,8 @@ async function agentLaunchIntent(
     ...(params.nativeChatDefault !== undefined
       ? { nativeChatDefault: params.nativeChatDefault }
       : {}),
-    ...(params.surface ? { surface: params.surface } : {})
+    ...(params.surface ? { surface: params.surface } : {}),
+    ...(acceptedEfforts ? { acceptedEfforts } : {})
   }
 }
 
@@ -104,7 +139,8 @@ export async function resolveUnlaunchedIntent(
       runtime.requireStore().getSettings().disabledTuiAgents
     )
   }
-  const intent = await agentLaunchIntent(params, runtime, early?.paneKey)
+  const acceptedEfforts = await resolveAgentLaunchAntigravityEfforts(params, runtime)
+  const intent = await agentLaunchIntent(params, runtime, early?.paneKey, acceptedEfforts)
   await validateReusedTerminal(intent, runtime)
   const preflight = decideAgentLaunchIntentMode({ intent, runtime, ...modeOptions })
   const decidedMode =

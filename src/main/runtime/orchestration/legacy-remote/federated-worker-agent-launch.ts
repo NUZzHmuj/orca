@@ -32,6 +32,7 @@ export async function launchFederatedWorkerAgent(args: {
   params: FederationAttachStartInput
   agent: TuiAgent | undefined
   launchPreferences: AgentLaunchPreferences | undefined
+  acceptedEfforts?: readonly string[]
   /** The workspace to start in; absent creates the new top-level worktree the params describe. */
   worktree?: { id: string }
   /** The paired client that asked, so its own sidebar counts the new worktree as its own. */
@@ -67,6 +68,7 @@ export async function launchFederatedWorkerAgent(args: {
         ? { kind: 'existing', worktree: args.worktree.id }
         : { kind: 'create-worktree', create: {} },
       ...(args.launchPreferences ? { sessionOptions: args.launchPreferences } : {}),
+      ...(args.acceptedEfforts ? { acceptedEfforts: args.acceptedEfforts } : {}),
       launchSource: 'orchestration'
     },
     terminalOnly: true,
@@ -123,6 +125,7 @@ export async function launchFederatedWorkerAgent(args: {
           startupLaunchSource: 'orchestration',
           startupSuppressUpdatePrompt: true,
           ...(args.launchPreferences ? { startupLaunchPreferences: args.launchPreferences } : {}),
+          ...(args.acceptedEfforts ? { startupAcceptedEfforts: args.acceptedEfforts } : {}),
           activate: false,
           ...(args.creatorProvenance ? { creatorProvenance: args.creatorProvenance } : {}),
           ...(params.botOwner ? { botOwner: { ...params.botOwner, how: 'created' as const } } : {}),
@@ -201,6 +204,7 @@ export async function launchFederatedWorkerAgent(args: {
           launchSource: 'orchestration',
           suppressStartupUpdatePrompt: true,
           ...(args.launchPreferences ? { launchPreferences: args.launchPreferences } : {}),
+          ...(args.acceptedEfforts ? { acceptedEfforts: args.acceptedEfforts } : {}),
           title: `worker-${params.taskId}`,
           presentation: 'background'
         })

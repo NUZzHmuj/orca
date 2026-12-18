@@ -19,8 +19,10 @@ import type { FederationAttachStartInput } from '../../../../../../../../shared/
 import {
   assertWorkerLaunchPreferencesCreateTerminal,
   createWorkerLaunchReceipt,
+  formatDroppedInheritedLaunchWarning,
   resolveWorkerLaunchPreferences
 } from './worker-launch-preferences'
+import { resolveAntigravityLaunchAcceptedEfforts } from '../../../../../../agent-session/model-catalog/antigravity-launch-effort'
 import type { WorkerStartInput } from '../worker-start-input'
 
 type WorkerStartLaunch = ReturnType<typeof resolveWorkerLaunchPreferences>
@@ -212,6 +214,28 @@ async function resolveWorkerStartAgent(args: {
   }
   if (agent) {
     args.runtime.validateOrchestrationAgentLauncher(agent)
+    const antigravityEffort = await resolveAntigravityLaunchAcceptedEfforts({
+      runtime: args.runtime,
+      agent,
+      model: args.model,
+      effort: args.effort
+    })
+    if (antigravityEffort.kind === 'refused') {
+      if (args.inheritedLaunchPreferences && (args.model || args.effort)) {
+        return {
+          agent,
+          launch: {
+            preferences: undefined,
+            receipt: createWorkerLaunchReceipt({ agent }),
+            warning: formatDroppedInheritedLaunchWarning(
+              { model: args.model, effort: args.effort },
+              antigravityEffort.message
+            )
+          }
+        }
+      }
+      throw new OrchestrationError('invalid_argument', antigravityEffort.message)
+    }
     return {
       agent,
       launch: resolveWorkerLaunchPreferences({
@@ -221,6 +245,9 @@ async function resolveWorkerStartAgent(args: {
         ...(args.surface ? { surface: args.surface } : {}),
         model: args.model,
         effort: args.effort,
+        ...(antigravityEffort.kind === 'accepted'
+          ? { acceptedEfforts: antigravityEffort.acceptedEfforts }
+          : {}),
         inheritedLaunchPreferences: args.inheritedLaunchPreferences
       })
     }

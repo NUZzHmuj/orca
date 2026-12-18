@@ -142,6 +142,7 @@ export const ORCHESTRATION_FEDERATION_ATTACH_METHODS = [
             params,
             agent,
             launchPreferences: launch.preferences,
+            ...(launch.acceptedEfforts ? { acceptedEfforts: launch.acceptedEfforts } : {}),
             ...(existing
               ? { worktree: existing }
               : { creatorProvenance: resolveRpcWorkspaceCreatorProvenance(context) }),
@@ -182,12 +183,7 @@ export const ORCHESTRATION_FEDERATION_ATTACH_METHODS = [
               terminalHandle,
               orcaSessionId: null
             })
-            effects.push({
-              kind: 'terminal',
-              role: 'agent',
-              action: 'reused',
-              id: terminalHandle
-            })
+            effects.push({ kind: 'terminal', role: 'agent', action: 'reused', id: terminalHandle })
           } else {
             failedStage = 'terminal_create'
             ;({ terminalHandle, terminalCreation, warning } = await launchAgent(worktree))

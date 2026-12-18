@@ -208,6 +208,7 @@ export abstract class OrcaRuntimeWithActivateManagedWorktree extends OrcaRuntime
       extraAgentArgs?: string
       suppressStartupUpdatePrompt?: boolean
       launchSource?: string
+      acceptedEfforts?: readonly string[]
       onPromptCarry?: (carried: boolean) => void
       forceLine?: true
       /** The existing workspace it starts in; absent is a new workspace of `repo`. */
