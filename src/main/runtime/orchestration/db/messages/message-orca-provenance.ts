@@ -7,7 +7,8 @@ export const BOT_SIDE_CHAT_NOTICE_SENDER = 'orca:side-chat'
 export type OrcaAuthoredMail = 'item-mail' | 'bot-request' | 'side-chat-notice'
 
 /** The sender and payload of mail some caller wrote: it may not pose as Orca's own item mail or
- *  carry a bot request's field, which make a receiver admit the payload's image paths. */
+ *  carry Orca-authored payload flags (`botRequest`, `ownerSourced`), which govern attachment
+ *  admission and bot memory attribution. */
 export function callerMailProvenance(msg: {
   from: string
   payload?: string
@@ -37,7 +38,8 @@ export function callerMailProvenance(msg: {
   const reserved = (key: string) =>
     key === 'workerSettings' ||
     key.startsWith('workerSettings.') ||
-    (!orcaAuthored && key === 'botRequest')
+    (!orcaAuthored && key === 'botRequest') ||
+    ((orcaAuthored !== 'item-mail' || from !== BOT_ITEM_MAIL_SENDER) && key === 'ownerSourced')
   if (!msg.workerSettings && !Object.keys(parsed).some(reserved)) {
     return payload
   }

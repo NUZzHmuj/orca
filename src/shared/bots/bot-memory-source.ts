@@ -1,6 +1,11 @@
 // Where a bot's new memories came from, as Orca saw it: the messages that started its turns, never
 // the bot's say-so. A label is what MEMORY.md and Settings show after "from"; null is the owner.
 import type { AgentJournalItemBody } from '../agent-session/journal/agent-session-journal-types'
+import {
+  orchestrationMailNotice,
+  type AgentMessageSource
+} from '../agent-session/journal/agent-session-message-source'
+import { BOT_ITEM_MAIL_SENDER } from './bot-item-mail-sender'
 import type { ConnectorMessageAsker } from '../connector-message-asker'
 import { CONNECTOR_SOURCE_NAMES } from '../connectors/external-conversation-link'
 import { sliceAtCodeUnitLimit } from '../text/surrogate-safe-text-slice'
@@ -68,6 +73,20 @@ function outsideSource(body: AgentJournalItemBody): OutsideSource | null {
     : null
 }
 
+/** True only when every message on an Orca-authored item-mail notice was stamped owner-sourced
+ *  by the host. Any mixed batch, non-item mail, or unstamped item mail fails closed. */
+function isOwnerSourcedItemMail(from: AgentMessageSource): boolean {
+  const mail = orchestrationMailNotice(from)
+  return (
+    mail !== null &&
+    Array.isArray(mail.messages) &&
+    mail.messages.length > 0 &&
+    mail.messages.every(
+      (m) => Boolean(m) && m.from === BOT_ITEM_MAIL_SENDER && m.ownerSourced === true
+    )
+  )
+}
+
 function rawOutsideSource(body: AgentJournalItemBody): OutsideSource | null {
   if (body.kind !== 'message' || body.role !== 'user') {
     return null
@@ -79,7 +98,10 @@ function rawOutsideSource(body: AgentJournalItemBody): OutsideSource | null {
   if (body.origin === 'connector') {
     return body.asker ? askerSource(body.asker) : { place: 'a connector message' }
   }
-  return body.from ? { place: 'another agent' } : null
+  if (!body.from) {
+    return null
+  }
+  return isOwnerSourcedItemMail(body.from) ? null : { place: 'another agent' }
 }
 
 /** Gathers sources from rows or other gatherings, in order, keeping only what a label can show. */
