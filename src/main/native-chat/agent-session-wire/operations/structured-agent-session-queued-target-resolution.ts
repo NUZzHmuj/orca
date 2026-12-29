@@ -21,6 +21,8 @@ import { clearMatchingStagedTargetOnSwitchFailure } from './structured-agent-ses
 import type { StructuredAgentSessionHostSession } from '../host/structured-agent-session-host-types'
 import {
   hostSupportsTargetAgent,
+  sessionHasOpenDispatch,
+  sessionOwesWorkForProviderSwitch,
   sessionProviderSwitchOwedWorkBlock,
   type ProviderSwitchHostContext
 } from './structured-agent-session-provider-switch-commit'
@@ -179,4 +181,86 @@ export function refusalFor(
     return 'approvals'
   }
   return hostSupportsTargetAgent(ctx.deps, record, agent) ? undefined : 'unavailable'
+}
+
+/** Whether a submission is a person's explicit pick in Orca (lifts open-task switch gate). */
+export async function isExplicitPickSubmission(
+  session: StructuredAgentSessionHostSession,
+  submission: AgentJournalSubmission,
+  admittedExternal: boolean
+): Promise<boolean> {
+  if (
+    submission.targetSelection === undefined ||
+    admittedExternal ||
+    submission.source?.kind === 'agent'
+  ) {
+    return false
+  }
+  const body = await session.journal.reads.itemBody(
+    agentJournalSubmissionKey(submission.clientMessageId)
+  )
+  return body?.kind === 'message' && body.from === undefined && body.origin === undefined
+}
+
+/** Open worker tasks block implicit switches; explicit picks lift only the open-task gate. */
+export async function owesSwitchWork(
+  ctx: ProviderSwitchHostContext,
+  sessionId: string,
+  session: StructuredAgentSessionHostSession,
+  submission: AgentJournalSubmission,
+  admittedExternal: boolean
+): Promise<boolean> {
+  const allowOpenWorkerTask =
+    sessionHasOpenDispatch(ctx, sessionId) &&
+    (await isExplicitPickSubmission(session, submission, admittedExternal))
+  return sessionOwesWorkForProviderSwitch(ctx, sessionId, session, { allowOpenWorkerTask })
+}
+
+/** Verify open worker task handoff text can be built before switching; fail closed on failure. */
+export function readSwitchWorkerTaskHandoff(
+  ctx: ProviderSwitchHostContext,
+  record: AgentSessionRecord,
+  targetProvider: StructuredAgentId
+): { ok: true; hasOpenTask: boolean } | { ok: false } {
+  const hasOpen = ctx.deps.hasOpenDispatch?.(record) === true
+  const read = ctx.deps.readOpenWorkerTaskHandoff
+  if (!read) {
+    return hasOpen ? { ok: false } : { ok: true, hasOpenTask: false }
+  }
+  try {
+    const text = read({ ...record, provider: targetProvider })?.trim() || null
+    if (hasOpen && !text) {
+      ctx.deps.logger.warn('open worker task handoff was empty; aborting agent switch', {
+        scope: 'provider-switch',
+        sessionId: record.sessionId,
+        targetProvider
+      })
+      return { ok: false }
+    }
+    return { ok: true, hasOpenTask: text !== null }
+  } catch (error: unknown) {
+    ctx.deps.logger.warn('building open worker task handoff failed; aborting agent switch', {
+      scope: 'provider-switch',
+      sessionId: record.sessionId,
+      targetProvider,
+      error
+    })
+    return { ok: false }
+  }
+}
+
+export type SwitchPreflightResult =
+  | { ok: true; hasOpenTask: boolean }
+  | { ok: false; cause?: AgentSessionAgentSwitchFailureCause }
+
+export function preflightSwitch(
+  ctx: ProviderSwitchHostContext,
+  record: AgentSessionRecord,
+  targetProvider: StructuredAgentId
+): SwitchPreflightResult {
+  const refusal = refusalFor(ctx, record, targetProvider)
+  if (refusal) {
+    return { ok: false, cause: refusal }
+  }
+  return readSwitchWorkerTaskHandoff(ctx, record, targetProvider)
 }

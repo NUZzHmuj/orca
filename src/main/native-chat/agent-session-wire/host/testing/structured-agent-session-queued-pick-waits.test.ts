@@ -55,11 +55,15 @@ it('keeps a claimed pick on the card a restart returns its send to', async () =>
 it('holds a queued switch with an open worker task only while background work runs, then sends the queue in order', async () => {
   let childWork: ReturnType<typeof childRecord>[] = []
   const hasOpenDispatch = vi.fn(() => true)
+  const readOpenWorkerTaskHandoff = vi.fn(
+    () => '[Open worker task carried over to you in this chat.]'
+  )
   rig = await createQueuedMessageTestRig({
     agent: 'claude',
     restartable: true,
     hostDeps: {
       hasOpenDispatch,
+      readOpenWorkerTaskHandoff,
       statusSink: {
         publish: () => {},
         forget: () => {},
@@ -138,7 +142,107 @@ it('holds a queued switch with an open worker task only while background work ru
   await eventually(() => expect(current.dispatch).toHaveBeenCalledTimes(3))
   const sent = current.dispatch.mock.calls.slice(1).map(([call]) => JSON.stringify(call))
   expect(sent[0]).toContain('first')
+  expect(sent[0]).toContain('Open worker task carried over to you in this chat.')
   expect(sent[1]).toContain('second')
   expect(current.store.getRecord(SESSION)?.provider).toBe('codex')
   expect(hasOpenDispatch()).toBe(true)
+  expect(readOpenWorkerTaskHandoff).toHaveBeenCalled()
+})
+
+it('holds a saved-agent switch behind an open worker task, names it next only while background work runs, and wakes it once the task ends', async () => {
+  const ROOM_SESSION = 'bot-group-member-worker'
+  let taskOpen = true
+  let savedAgent: 'codex' | undefined
+  let childWork: ReturnType<typeof childRecord>[] = []
+  rig = await createQueuedMessageTestRig({
+    sessionId: ROOM_SESSION,
+    agent: 'claude',
+    restartable: true,
+    hostDeps: {
+      hasOpenDispatch: () => taskOpen,
+      resolveDefaultTargetSelection: (record) =>
+        savedAgent && record.provider !== savedAgent ? { agent: savedAgent } : undefined,
+      statusSink: {
+        publish: () => {},
+        forget: () => {},
+        readChildWork: () => childWork,
+        readChildWorkHandles: () => new Set(childWork.map((child) => child.id))
+      },
+      isProviderSwitchReleased: () => true,
+      resolveSwitchAccountHome: async () => codexHome
+    }
+  })
+  const current = rig
+  const published = async () => {
+    const page = await current.host.history({ sessionId: ROOM_SESSION, direction: 'tail' })
+    return page.ok
+      ? [page.page.nextQueuedMessageId, page.page.queuedMessages?.map((card) => card.messageId)]
+      : null
+  }
+  const running = await current.workingSend()
+  await current.settleAccepted(running, 'running')
+  savedAgent = 'codex'
+
+  // Unpicked room post follows the saved agent, so the open task queues and holds it.
+  expect(await current.send('Follow saved agent').result).toMatchObject({
+    ok: true,
+    value: { queued: {} }
+  })
+  await current.host.queued.refresh.andDeliver(ROOM_SESSION)
+  expect(await published()).toEqual([null, [expect.any(String)]])
+  expect(current.dispatch).toHaveBeenCalledTimes(1)
+  expect(current.store.getRecord(ROOM_SESSION)?.provider).toBe('claude')
+
+  const latestNext: Record<string, string | null | undefined> = {}
+  const subscribe = (id: string, reader: { projectJournalEvent?: typeof queuedImageReaderEvent }) =>
+    current.host.subscribe({
+      id,
+      sessionId: ROOM_SESSION,
+      ...reader,
+      emit: (event) => {
+        const next = 'page' in event ? event.page.nextQueuedMessageId : undefined
+        const sent = 'nextQueuedMessageId' in event ? event.nextQueuedMessageId : next
+        if (sent !== undefined) {
+          latestNext[id] = sent
+        }
+      }
+    })
+  await subscribe('current', {})
+  await subscribe('older', { projectJournalEvent: queuedImageReaderEvent })
+  await eventually(() => expect(latestNext).toEqual({ current: null, older: null }))
+
+  const handle = { idKind: 'task_id', id: 'bg-saved' } as const
+  childWork = [
+    childRecord({ id: 'bg-saved', kind: 'command', providerId: 'bg-saved', stoppable: true })
+  ]
+  current.host.publishChildWorkEvidence(ROOM_SESSION, [
+    {
+      type: 'live',
+      observedAt: 1,
+      child: {
+        handle,
+        kind: 'command',
+        residency: 'background',
+        state: 'working',
+        stoppable: true
+      }
+    }
+  ])
+  const first = (await published())?.[1]?.[0]
+  await eventually(() => expect(latestNext).toEqual({ current: first, older: first }))
+  expect(await published()).toEqual([first, [first]])
+
+  childWork = []
+  current.host.publishChildWorkEvidence(ROOM_SESSION, [
+    { type: 'ended', observedAt: 2, handle, outcome: 'succeeded' }
+  ])
+  await eventually(() => expect(latestNext).toEqual({ current: null, older: null }))
+  expect(current.dispatch).toHaveBeenCalledTimes(1)
+  expect(current.store.getRecord(ROOM_SESSION)?.provider).toBe('claude')
+
+  taskOpen = false
+  current.host.queued.onWorkerTaskChanged(ROOM_SESSION)
+  await eventually(() => expect(current.dispatch).toHaveBeenCalledTimes(2))
+  expect(current.store.getRecord(ROOM_SESSION)?.provider).toBe('codex')
+  expect(JSON.stringify(current.dispatch.mock.calls[1]![0])).toContain('Follow saved agent')
 })
