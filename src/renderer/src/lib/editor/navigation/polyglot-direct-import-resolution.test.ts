@@ -8,6 +8,7 @@ import {
   findJavaLocalSymbolImport,
   findPythonAbsoluteSymbolImport
 } from './polyglot-import-resolvers'
+import { clearPythonWorkspaceRootsCache } from './python-workspace-roots'
 import {
   clearDefinitionResolutionCache,
   resolveSymbolDefinitions,
@@ -20,6 +21,7 @@ describe('Python, Java, and C/C++ direct import & sibling resolution (zero ripgr
     clearDefinitionResolutionCache()
     clearComposerPsr4Cache()
     clearJavaSiblingDirCache()
+    clearPythonWorkspaceRootsCache()
   })
 
   it('resolves C/C++ paired header/source files (`src/ <-> include/`) and local `#include "..."` while blocking traversal/absolute paths', async () => {
@@ -303,5 +305,177 @@ describe('Python, Java, and C/C++ direct import & sibling resolution (zero ripgr
     const quotesInComment =
       '# comment mentioning """\n"""package docstring"""\nfrom ..billing import refund'
     expect(pythonPackageImportsName(quotesInComment, 'refund', 'app/reexp/__init__.py')).toBe(true)
+  })
+
+  it('resolves Python absolute imports in nested src, uv workspace namespace packages, non-src roots, and root/src layouts', async () => {
+    const files: Record<string, string> = {
+      '/repo/pyproject.toml': [
+        '[project]',
+        'name = "monorepo"',
+        'description = """',
+        '[tool.uv.workspace]',
+        'members = ["ignored/*"]',
+        '"""',
+        '',
+        '[tool.uv.workspace] # active workspace',
+        'members = [',
+        '  "libs/*-auth", # namespace library',
+        "  'libs/flat-kit',",
+        '  "services/*",',
+        ']',
+        'exclude = ["libs/aaa-legacy-auth"]',
+        ''
+      ].join('\n'),
+      '/repo/app/billing.py': 'def charge_root():\n    return 1\n',
+      '/repo/src/toppkg/calc.py': 'def calc_total():\n    return 2\n',
+      '/repo/libs/aaa-legacy-auth/src/acme/auth/models.py': 'class Token:\n    legacy = True\n',
+      '/repo/libs/acme-auth/src/acme/auth/__init__.py': '',
+      '/repo/libs/acme-auth/src/acme/auth/models.py': [
+        'class Token:',
+        '    """Signed session token."""',
+        '    pass',
+        ''
+      ].join('\n'),
+      '/repo/libs/flat-kit/flatkit/__init__.py': '',
+      '/repo/libs/flat-kit/flatkit/flags.py': 'def is_enabled():\n    return True\n',
+      '/repo/services/billing/src/billing/app/__init__.py':
+        'from acme.auth.models import *\nfrom billing.app import users\n',
+      '/repo/services/billing/src/billing/app/users.py': 'class User:\n    pass\n',
+      '/repo/services/billing/src/billing/app/handlers/session.py': [
+        'from acme import auth',
+        'from acme.auth import models',
+        'from acme.auth.models import Token',
+        'from billing.app import Token as ReexportedToken, users',
+        'from billing.app.users import User',
+        'from flatkit.flags import is_enabled',
+        'from app.billing import charge_root',
+        'from toppkg.calc import calc_total',
+        'auth; models; Token; ReexportedToken; users; User; is_enabled; charge_root; calc_total',
+        ''
+      ].join('\n'),
+      '/repo/services/billing/tests/test_session.py': [
+        'from billing.app.users import User',
+        'User()',
+        ''
+      ].join('\n'),
+      '/repo/backend/python/app/myapp/__init__.py': '',
+      '/repo/backend/python/app/myapp/utils/__init__.py': '',
+      '/repo/backend/python/app/myapp/utils/parsing.py': 'def parse_doc():\n    return {}\n',
+      '/repo/backend/python/app/myapp/handlers/view.py': [
+        'from myapp.utils.parsing import parse_doc',
+        'parse_doc()',
+        ''
+      ].join('\n'),
+      '/repo/backend/python/app/tests/test_parsing.py': [
+        'from myapp.utils.parsing import parse_doc',
+        'parse_doc()',
+        ''
+      ].join('\n')
+    }
+    const listDir = async (dirPath: string) => {
+      const prefix = `${dirPath.replace(/\/+$/, '')}/`
+      const entries = new Map<string, boolean>()
+      for (const filePath of Object.keys(files)) {
+        if (!filePath.startsWith(prefix)) {
+          continue
+        }
+        const rest = filePath.slice(prefix.length)
+        const slashIdx = rest.indexOf('/')
+        if (slashIdx === -1) {
+          entries.set(rest, false)
+        } else {
+          entries.set(rest.slice(0, slashIdx), true)
+        }
+      }
+      return Array.from(entries, ([name, isDirectory]) => ({ name, isDirectory }))
+    }
+    const searchFiles = vi.fn(async () => ({ files: [], totalMatches: 0, truncated: false }))
+    const host: DefinitionSearchHost = {
+      searchFiles,
+      readFile: async (p) => (files[p] ? { content: files[p] } : null),
+      pathsExist: async (paths) => paths.map((p) => p in files),
+      listDir
+    }
+    const resolveIn = (relativePath: string, lineNumber: number, symbolName: string) => {
+      const sourceText = files[`/repo/${relativePath}`]
+      const lineText = sourceText.split('\n')[lineNumber - 1]
+      return resolveSymbolDefinitions(
+        {
+          worktreePath: '/repo',
+          filePath: `/repo/${relativePath}`,
+          relativePath,
+          languageId: 'python',
+          sourceText,
+          lineText,
+          lineNumber,
+          column: lineText.indexOf(symbolName) + 1,
+          symbolName,
+          disableWorkspaceSearch: true
+        },
+        host
+      )
+    }
+
+    const sessionPath = 'services/billing/src/billing/app/handlers/session.py'
+    // Root and top-level src/ imports resolve without reading pyproject.toml.
+    expect(await resolveIn(sessionPath, 9, 'charge_root')).toMatchObject([
+      { relativePath: 'app/billing.py', line: 1 }
+    ])
+    expect(await resolveIn(sessionPath, 9, 'calc_total')).toMatchObject([
+      { relativePath: 'src/toppkg/calc.py', line: 1 }
+    ])
+    // Intra-member nested src/ imports resolve from currentRelativePath without reading pyproject.toml.
+    expect(await resolveIn(sessionPath, 9, 'users')).toMatchObject([
+      { relativePath: 'services/billing/src/billing/app/users.py', line: 1, isModule: true }
+    ])
+    expect(await resolveIn(sessionPath, 9, 'User')).toMatchObject([
+      { relativePath: 'services/billing/src/billing/app/users.py', line: 1 }
+    ])
+    expect(await resolveIn('services/billing/tests/test_session.py', 2, 'User')).toMatchObject([
+      { relativePath: 'services/billing/src/billing/app/users.py', line: 1 }
+    ])
+    // Non-src nested Python root resolves directly (both inside package and from sibling tests).
+    expect(
+      await resolveIn('backend/python/app/myapp/handlers/view.py', 2, 'parse_doc')
+    ).toMatchObject([{ relativePath: 'backend/python/app/myapp/utils/parsing.py', line: 1 }])
+    expect(
+      await resolveIn('backend/python/app/tests/test_parsing.py', 2, 'parse_doc')
+    ).toMatchObject([{ relativePath: 'backend/python/app/myapp/utils/parsing.py', line: 1 }])
+
+    // Cross-member uv workspace imports resolve PEP 420 namespace modules, symbols, star re-exports, and flat layouts (respecting exclude).
+    expect(await resolveIn(sessionPath, 9, 'models')).toMatchObject([
+      { relativePath: 'libs/acme-auth/src/acme/auth/models.py', line: 1, isModule: true }
+    ])
+    expect(await resolveIn(sessionPath, 9, 'Token')).toMatchObject([
+      { relativePath: 'libs/acme-auth/src/acme/auth/models.py', line: 1 }
+    ])
+    expect(await resolveIn(sessionPath, 9, 'auth')).toMatchObject([
+      { relativePath: 'libs/acme-auth/src/acme/auth/__init__.py', line: 1, isModule: true }
+    ])
+    expect(await resolveIn(sessionPath, 9, 'ReexportedToken')).toMatchObject([
+      { relativePath: 'libs/acme-auth/src/acme/auth/models.py', line: 1 }
+    ])
+    expect(await resolveIn(sessionPath, 9, 'is_enabled')).toMatchObject([
+      { relativePath: 'libs/flat-kit/flatkit/flags.py', line: 1 }
+    ])
+
+    const hover = await resolveSymbolHoverPreview(
+      {
+        worktreePath: '/repo',
+        filePath: `/repo/${sessionPath}`,
+        relativePath: sessionPath,
+        languageId: 'python',
+        sourceText: files[`/repo/${sessionPath}`],
+        lineText: files[`/repo/${sessionPath}`].split('\n')[8],
+        lineNumber: 9,
+        column: files[`/repo/${sessionPath}`].split('\n')[8].indexOf('Token') + 1,
+        symbolName: 'Token'
+      },
+      host,
+      () => 'python'
+    )
+    expect(hover?.locationLabel).toBe('libs/acme-auth/src/acme/auth/models.py:1')
+    expect(hover?.docComment).toBe('Signed session token.')
+    expect(searchFiles).not.toHaveBeenCalled()
   })
 })
