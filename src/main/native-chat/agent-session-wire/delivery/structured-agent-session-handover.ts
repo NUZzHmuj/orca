@@ -127,9 +127,8 @@ export async function beginSubmissionHandover(
       await ctx.clearProviderHandoff?.()
       needsHandoff = false
     }
-    const handoff = rec?.providerHandoff
     const openWorkerTaskHandoff =
-      needsHandoff && rec && handoff?.fromProvider !== handoff?.toProvider
+      needsHandoff && rec && rec.providerHandoff?.sameAgentRecovery !== true
         ? readRequiredOpenWorkerTaskHandoff(ctx, rec)
         : null
     providerHandoffPending = needsHandoff
