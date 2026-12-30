@@ -1464,6 +1464,14 @@ jobs:
 
       - wait: win-pty-smoke
 
+      - name: Upload Windows unpacked app for local verification
+        uses: actions/upload-artifact@v7
+        with:
+          name: orca-win-unpacked-92955
+          path: dist/win-unpacked
+          retention-days: 1
+          if-no-files-found: error
+
   e2e:
     name: e2e
     # The spec list comes from path detection. Static analysis runs independently and still gates merge.
