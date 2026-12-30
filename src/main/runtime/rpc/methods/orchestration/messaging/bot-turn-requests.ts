@@ -2,14 +2,20 @@
 
 import type { OrchestrationDb } from '../../../../orchestration/db/orchestration-db'
 import { botRequestsTurnAnswered } from '../../../../../bots/requests/bot-turn-answered-requests'
-import { botRequestRecord, requestIdsOfMail } from './bot-request-record'
+import { botRequestRecord, requestIdsOfMail, workerMailHandoffForBot } from './bot-request-record'
 import { chatHandles } from './bot-status-waiting-ask'
 
 const STILL_MAILED_TO_SQL = `SELECT id FROM messages
   WHERE id IN (SELECT value FROM json_each(?)) AND to_handle IN (SELECT value FROM json_each(?))`
 
-/** The parent request answered by the child whose reply or notice this mail is, when this bot sent it. */
-function parentRequestOf(db: OrchestrationDb, botId: string, messageId: string): string | null {
+/** The parent request answered by the child whose reply or notice this mail is, when this bot sent
+ *  it, or the handoff this chat's worker was started for. */
+function parentRequestOf(
+  db: OrchestrationDb,
+  botId: string,
+  handles: readonly string[],
+  messageId: string
+): string | null {
   // Select only reply_to and thread_id by PK — avoids hydrating message bodies.
   const row = db.db.prepare('SELECT reply_to, thread_id FROM messages WHERE id = ?').get(messageId)
   const childId =
@@ -19,7 +25,10 @@ function parentRequestOf(db: OrchestrationDb, botId: string, messageId: string):
         ? row.thread_id
         : null
   const child = childId ? botRequestRecord(db, childId) : null
-  return child?.fromBotId === botId ? (child.answersRequest ?? null) : null
+  if (child?.fromBotId === botId && child.answersRequest) {
+    return child.answersRequest
+  }
+  return workerMailHandoffForBot(db, botId, handles, messageId)
 }
 
 export async function readBotTurnRequests(
@@ -41,7 +50,8 @@ export async function readBotTurnRequests(
 }> {
   const wokenParentIds = new Set<string>()
   const turnMailIds = new Set<string>()
-  const handles = JSON.stringify(chatHandles(sessionId))
+  const chatHandleList = chatHandles(sessionId)
+  const handles = JSON.stringify(chatHandleList)
   const noticeIds = new Set<string>()
   /** A handover notice stands only for requests still this chat's: a later Home Chat settles the rest. */
   const requestIdsOf = (messageId: string): readonly string[] => {
@@ -62,7 +72,7 @@ export async function readBotTurnRequests(
     reportFallback,
     parentRequestOf: (messageId) => {
       turnMailIds.add(messageId)
-      const parentId = parentRequestOf(db, botId, messageId)
+      const parentId = parentRequestOf(db, botId, chatHandleList, messageId)
       if (parentId) {
         wokenParentIds.add(parentId)
       }

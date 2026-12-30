@@ -1,6 +1,8 @@
 // The record this host wrote beside a bot request when it admitted it.
+import { formatOrcaSessionAddress } from '#shared/agent-session/identity/orca-session-address'
 import { BOT_SIDE_CHAT_NOTICE_SENDER } from '../../../../orchestration/db/messages/message-orca-provenance'
 import type { OrchestrationDb } from '../../../../orchestration/db/orchestration-db'
+import { currentRunCoordinatorOrcaSessionId } from '../../../../orchestration/db/runs/run-coordinator-orca-session'
 import type { BotRequestRecord } from '../../../../../bots/requests/bot-request-view'
 import type { BotRequestActsFor } from '../../../../../bots/access/bot-request-asker'
 import type { OrcaRuntimeService } from '../../../../orca-runtime'
@@ -57,9 +59,9 @@ export function requestIdsOfMail(db: OrchestrationDb, messageId: string): readon
     .flatMap(({ id }) => (typeof id === 'string' ? [id] : []))
 }
 
-/** Whom the worker that sent a mail was started for, by its Dispatch's stamp; null for mail of anyone
- *  else, of a worker on another computer, or of one whose stamp names nobody. */
-export function workerMailIsFor(db: OrchestrationDb, messageId: string): BotRequestAsker[] | null {
+/** The Dispatch whose worker sent a mail, verified against its sender; null for anyone else or a
+ *  worker on another computer. */
+function workerMailDispatch(db: OrchestrationDb, messageId: string) {
   const mail = db.inbox.getMessageById(messageId)
   if (!mail) {
     return null
@@ -76,9 +78,48 @@ export function workerMailIsFor(db: OrchestrationDb, messageId: string): BotRequ
           mail.from_handle,
           sender.paneKey ?? undefined
         )
-  return dispatch?.acts_for && sendsAsDispatchWorker(db, dispatch, sender, mail.type)
-    ? stampedActsFor(dispatch.acts_for)
-    : null
+  return dispatch && sendsAsDispatchWorker(db, dispatch, sender, mail.type) ? dispatch : null
+}
+
+/** Whom the worker that sent a mail was started for, by its Dispatch's stamp; null for mail of anyone
+ *  else, of a worker on another computer, or of one whose stamp names nobody. */
+export function workerMailIsFor(db: OrchestrationDb, messageId: string): BotRequestAsker[] | null {
+  const stamp = workerMailDispatch(db, messageId)?.acts_for
+  return stamp ? stampedActsFor(stamp) : null
+}
+
+/** The handoff this chat's worker was started for, when this bot and chat still hold it and the
+ *  sender proves it is that Dispatch's worker; null for any other mail or another bot's or chat's
+ *  handoff. */
+export function workerMailHandoffForBot(
+  db: OrchestrationDb,
+  botId: string,
+  handles: readonly string[],
+  messageId: string
+): string | null {
+  const handoffId = workerMailDispatch(db, messageId)?.handoff_message_id
+  if (!handoffId) {
+    return null
+  }
+  const request = db.botRequests.getBotRequest(handoffId)
+  if (request?.to_bot_id !== botId || request.purpose !== 'handoff') {
+    return null
+  }
+  const handoff = db.inbox.getMessageById(handoffId)
+  if (!handoff) {
+    return null
+  }
+  if (handles.includes(handoff.to_handle)) {
+    return handoffId
+  }
+  if (handoff.to_handle.startsWith('run:')) {
+    const run = db.runs.getRun(handoff.to_handle.slice('run:'.length))
+    const coordinator = run ? currentRunCoordinatorOrcaSessionId(run) : null
+    if (coordinator && handles.includes(formatOrcaSessionAddress(coordinator))) {
+      return handoffId
+    }
+  }
+  return null
 }
 
 /** Whom a request acts for, and the event that started its chain, as this host recorded it; null
